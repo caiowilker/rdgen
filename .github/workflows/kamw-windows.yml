@@ -118,6 +118,12 @@ jobs:
               sys.exit('custom-rendezvous-server do custom difere de server')
           if ov.get('key', cfg['key']) != cfg['key']:
               sys.exit('key do custom difere de key')
+          # RustDesk >= 1.5 recusa instalar se o nome em runtime tiver espaço
+          # ou outro caractere fora de [A-Za-z0-9_-] (validate_install_app_name).
+          import re
+          for k, v in (('appname', cfg['appname']), ('custom.app-name', custom.get('app-name', cfg['appname']))):
+              if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_-]*', v):
+                  sys.exit(f'{k}={v!r} inválido: use só letras, números, - e _ (sem espaço)')
           with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
               for k, v in cfg.items():
                   f.write(f"{k}={v}\n")
