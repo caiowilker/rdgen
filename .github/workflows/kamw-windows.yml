@@ -1,8 +1,16 @@
 name: KAMW Windows Client
-run-name: KAMW Windows Client ${{ inputs.version }}
+run-name: KAMW Windows ${{ inputs.profile || 'kamw' }} ${{ inputs.version }}
 on: 
   workflow_dispatch:
     inputs:
+      profile:
+        description: 'perfil: kamw (cliente, só recebe) ou kamw-tecnico (técnico, só acessa)'
+        required: true
+        default: 'kamw'
+        type: choice
+        options:
+          - kamw
+          - kamw-tecnico
       version:
         description: 'version to buld'
         required: true
@@ -45,7 +53,7 @@ jobs:
   setup:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "config local em kamw/secrets.json"
+      - run: echo "config local em ${{ inputs.profile }}/secrets.json"
 
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
@@ -91,15 +99,39 @@ jobs:
         
       - name: Load KAMW config
         shell: python
+        env:
+          PROFILE: ${{ inputs.profile }}
         run: |
-          import json, os, shutil
-          cfg = json.load(open('kamw/secrets.json', encoding='utf-8'))
+          import base64, json, os, shutil, sys
+          profile = os.environ['PROFILE']
+          if profile not in ('kamw', 'kamw-tecnico'):
+              sys.exit(f'perfil desconhecido: {profile}')
+          cfg = json.load(open(f'{profile}/secrets.json', encoding='utf-8'))
+          # Falha cedo se a config estiver incompleta: sem isto o exe sairia
+          # apontando para o servidor público do RustDesk.
+          for k in ('server', 'serverPort', 'key', 'custom', 'appname', 'filename'):
+              if not str(cfg.get(k, '')).strip():
+                  sys.exit(f'{profile}/secrets.json sem {k}')
+          custom = json.loads(base64.b64decode(cfg['custom']))
+          ov = custom.get('override-settings', {})
+          if ov.get('custom-rendezvous-server') != cfg['server']:
+              sys.exit('custom-rendezvous-server do custom difere de server')
+          if ov.get('key', cfg['key']) != cfg['key']:
+              sys.exit('key do custom difere de key')
           with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
               for k, v in cfg.items():
                   f.write(f"{k}={v}\n")
+              f.write(f"KAMW_PROFILE={profile}\n")
+              # nome usado em runtime (APP_NAME vem do app-name do custom)
+              f.write(f"APP_DISPLAY_NAME={custom.get('app-name', cfg['appname'])}\n")
+          # ícone/logo: os do perfil, senão os do cliente (kamw/)
           dst = os.path.join(os.environ['RUNNER_TEMP'], 'kamw')
           shutil.copytree('kamw', dst, dirs_exist_ok=True)
-          print('config KAMW carregada:', sorted(cfg))
+          shutil.copytree(profile, dst, dirs_exist_ok=True)
+          for f in ('icon.png', 'logo.png'):
+              if not os.path.isfile(os.path.join(dst, f)):
+                  sys.exit(f'{f} ausente (o .gitignore ignora *.png: use git add -f)')
+          print('perfil', profile, '| conn-type', custom.get('conn-type'), '| app', custom.get('app-name'))
 
       - name: Export GitHub Actions cache environment variables
         uses: actions/github-script@v9
@@ -200,8 +232,9 @@ jobs:
           sed -i -e 's|RustDesk|${{ env.appname }}|' ./res/msi/Package/License.rtf
           
       - name: fix registry if appname has a space
-        if: contains(env.appname, ' ')
-        continue-on-error: true
+        # APP_NAME em runtime é o app-name do custom ("KAMW Suporte"), não o
+        # appname do build ("KAMWSuporte"): os comandos reg precisam de aspas.
+        if: contains(env.appname, ' ') || contains(env.APP_DISPLAY_NAME, ' ')
         shell: bash
         run: |
           #./src/platform/windows.rs
@@ -218,6 +251,11 @@ jobs:
           sed -i -e 's|{subkey}|\\\"{subkey}\\\"|' ./src/platform/windows.rs
           sed -i -e 's|reg delete HKEY_CLASSES_ROOT\\\\.{ext} /f|reg delete \\\"HKEY_CLASSES_ROOT\\\\.{ext}\\\" /f|' ./src/platform/windows.rs
           sed -i -e 's|reg delete HKEY_CLASSES_ROOT\\\\{ext} /f|reg delete \\\"HKEY_CLASSES_ROOT\\\\{ext}\\\" /f|' ./src/platform/windows.rs
+          # nenhum reg add/delete com {ext}/{subkey} pode ficar sem aspas
+          if grep -nE 'reg (add|delete) (HKEY_CLASSES_ROOT\\\\\.?\{ext\}|\{subkey\}|\{\} )' ./src/platform/windows.rs; then
+            echo "::error::comandos reg sem aspas em windows.rs"; exit 1
+          fi
+          echo "comandos reg com aspas: ok"
           
 
       - name: change company name
@@ -317,6 +355,21 @@ jobs:
           grep -nE "RENDEZVOUS_PORT|RELAY_PORT|WS_" ./libs/hbb_common/src/config.rs
           # ./flutter/pubspec.yaml
           #sed -i '/intl:/a \ \ archive: ^3.6.1' ./flutter/pubspec.yaml
+
+      - name: verify server and key were embedded
+        shell: bash
+        env:
+          SERVER_DOMAIN: ${{ env.server }}
+          SERVER_KEY: ${{ env.key }}
+        run: |
+          # O passo anterior tem continue-on-error; sem esta checagem um sed
+          # que não casou gera um exe que fala com o servidor público.
+          f=./libs/hbb_common/src/config.rs
+          grep -qF "$SERVER_DOMAIN" "$f" || { echo "::error::servidor não gravado em config.rs"; exit 1; }
+          grep -qF "$SERVER_KEY" "$f" || { echo "::error::chave não gravada em config.rs"; exit 1; }
+          if grep -qF "rs-ny.rustdesk.com" "$f"; then echo "::error::config.rs ainda aponta para rs-ny.rustdesk.com"; exit 1; fi
+          if grep -qF "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=" "$f"; then echo "::error::config.rs ainda tem a chave pública do RustDesk"; exit 1; fi
+          echo "servidor e chave KAMW gravados"
 
       - name: allow custom.txt
         uses: nick-fields/retry@v4
@@ -713,6 +766,8 @@ jobs:
         shell: bash
         run: |
           echo -n "${{ env.custom }}" | cat > ./rustdesk/custom_.txt
+          [ -s ./rustdesk/custom_.txt ] || { echo "::error::custom_.txt vazio"; exit 1; }
+          base64 -d ./rustdesk/custom_.txt | python3 -c "import json,sys; d=json.load(sys.stdin); print('custom_.txt ok:', d['app-name'], d['conn-type'])"
 
       - name: Build self-extracted executable
         shell: bash
@@ -795,7 +850,7 @@ jobs:
       - name: Upload KAMW client
         uses: actions/upload-artifact@v7
         with:
-          name: kamw-windows-x64
+          name: ${{ inputs.profile }}-windows-x64
           path: |
             ./SignOutput/${{ env.filename }}.exe
             ./SignOutput/${{ env.filename }}.msi
